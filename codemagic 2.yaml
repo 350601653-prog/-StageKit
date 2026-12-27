@@ -1,0 +1,743 @@
+# yaml-language-server: $schema=https://codemagic.io/codemagic-schema.json
+workflows:
+  ios-arm64-unsigned:
+    name: Fix4 - IPA iPhone + iPad (Files import)
+    instance_type: mac_mini_m2
+    max_build_duration: 30
+    environment:
+      xcode: latest
+    triggering:
+      events:
+        - push
+      branch_patterns:
+        - pattern: main
+          include: true
+      cancel_previous_builds: true
+    scripts:
+      - &prepare_stagekit
+        name: Prepare StageKit 1.2.1 with local folder import
+        script: |
+          set -euo pipefail
+          printf '%s  %s\n' '80b9327d9a4f611f7bfdd24dc7287d5a94e2ac379d11347d94af7bff308a7ec2' 'StageKit-source.zip' | shasum -a 256 -c -
+          mkdir StageKit-unpacked
+          unzip -q StageKit-source.zip -d StageKit-unpacked
+          git apply --directory=StageKit-unpacked --whitespace=nowarn - <<'STAGE_FIX4'
+          diff --git a/App/Artwork.swift b/App/Artwork.swift
+          index 6e8fc79..5750207 100644
+          --- a/App/Artwork.swift
+          +++ b/App/Artwork.swift
+          @@ -76,6 +76,6 @@ enum ArtCache {
+               }
+               if let info = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any],
+          -      let w = info[kCGImageSourcePixelWidth] as? Int,
+          -      let h = info[kCGImageSourcePixelHeight] as? Int, max(w, h) <= maxPixels
+          +      let w = info[kCGImagePropertyPixelWidth] as? Int,
+          +      let h = info[kCGImagePropertyPixelHeight] as? Int, max(w, h) <= maxPixels
+               {
+                 return UIImage(contentsOfFile: url.path)
+          diff --git a/App/Info.plist b/App/Info.plist
+          index 0d06fd1..c0c1195 100644
+          --- a/App/Info.plist
+          +++ b/App/Info.plist
+          @@ -6,5 +6,5 @@
+           	<string>$(DEVELOPMENT_LANGUAGE)</string>
+           	<key>CFBundleDisplayName</key>
+          -	<string>Shot Trick</string>
+          +	<string>酒鬼女神的酒诡</string>
+           	<key>CFBundleExecutable</key>
+           	<string>$(EXECUTABLE_NAME)</string>
+          @@ -23,4 +23,23 @@
+           	<key>LSRequiresIPhoneOS</key>
+           	<true/>
+          +	<key>UIFileSharingEnabled</key>
+          +	<true/>
+          +	<key>LSSupportsOpeningDocumentsInPlace</key>
+          +	<true/>
+          +	<key>CFBundleDocumentTypes</key>
+          +	<array>
+          +		<dict>
+          +			<key>CFBundleTypeName</key>
+          +			<string>Shot Trick 资源包</string>
+          +			<key>CFBundleTypeRole</key>
+          +			<string>Viewer</string>
+          +			<key>LSHandlerRank</key>
+          +			<string>Alternate</string>
+          +			<key>LSItemContentTypes</key>
+          +			<array>
+          +				<string>org.stagekit.offline.assetpack</string>
+          +			</array>
+          +		</dict>
+          +	</array>
+           	<key>UIApplicationSceneManifest</key>
+           	<dict>
+          diff --git a/App/StageApp.swift b/App/StageApp.swift
+          index f1d78e6..f664eb1 100644
+          --- a/App/StageApp.swift
+          +++ b/App/StageApp.swift
+          @@ -17,4 +17,5 @@ final class StageModel: ObservableObject {
+             @Published var missing = [String]()
+             @Published var busy = ""
+          +  @Published var importNote = ""
+             @Published var error: String?
+             @Published var menu = false
+          @@ -34,4 +35,7 @@ final class StageModel: ObservableObject {
+             private var save: URL { root.appendingPathComponent("run-v1.json") }
+             private var base: URL { root.appendingPathComponent("Pack-v1") }
+          +  private var documents: URL {
+          +    FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
+          +  }
+           
+             init() {
+          @@ -63,4 +67,8 @@ final class StageModel: ObservableObject {
+                 }
+                 try load()
+          +      if library == nil {
+          +        do { _ = try PackList.prepareInbox(in: documents) }
+          +        catch { importNote = "无法创建本机资源包目录。仍可单独选文件。" }
+          +      }
+               } catch { self.error = error.localizedDescription }
+             }
+          @@ -72,10 +80,33 @@ final class StageModel: ObservableObject {
+               title()
+             }
+          +  func scanInbox() {
+          +    guard busy.isEmpty, let packs, library == nil else { return }
+          +    do {
+          +      let files = try packs.inboxFiles(in: documents, installedAt: base)
+          +      guard !files.isEmpty else {
+          +        importNote = "未发现新资源包。请复制 " + missing.joined(separator: "、") + " 后再扫描。"
+          +        return
+          +      }
+          +      install(files)
+          +    } catch { importNote = error.localizedDescription }
+          +  }
+          +
+          +  func openPack(_ url: URL) {
+          +    guard url.isFileURL, url.pathExtension.lowercased() == "stage" else { return }
+          +    guard library == nil else { error = "本机已经导入全部游戏资源。"; return }
+          +    guard busy.isEmpty else { importNote = "请等当前文件导入结束后再打开下一个包。"; return }
+          +    install([url])
+          +  }
+          +
+             func install(_ urls: [URL]) {
+          -    guard let packs, busy.isEmpty, !urls.isEmpty else { return }
+          +    guard let packs, busy.isEmpty, library == nil else { return }
+          +    guard !urls.isEmpty else {
+          +      importNote = "未收到文件。可以改用下方的本机文件夹导入。"
+          +      return
+          +    }
+               if urls.count > 1
+                 && urls.contains(where: { ["apk", "zip"].contains($0.pathExtension.lowercased()) })
+               {
+          -      error = "只需选一个原 APK，或单独选一至三个 .stage 资源包。"
+          +      importNote = "只需选一个原 APK，或单独选一至三个 .stage 资源包。ZIP 请先解压。"
+                 return
+               }
+          @@ -83,12 +114,24 @@ final class StageModel: ObservableObject {
+                 forResource: "APKIndex", withExtension: "json", subdirectory: "Content")
+               progress = 0
+          +    importNote = ""
+               busy = "正在校验资源…"
+               let directory = base
+          -    Task {
+          +    // Take the grants while the picker or Open In callback is active. Sandbox
+          +    // copies and Documents URLs already have access and normally return false.
+          +    let scoped = urls.filter { $0.startAccessingSecurityScopedResource() }
+          +    Task { [self] in
+                 let screenLock = UIApplication.shared.isIdleTimerDisabled
+                 UIApplication.shared.isIdleTimerDisabled = true
+          -      defer { UIApplication.shared.isIdleTimerDisabled = screenLock }
+          +      defer {
+          +        for url in scoped { url.stopAccessingSecurityScopedResource() }
+          +        UIApplication.shared.isIdleTimerDisabled = screenLock
+          +        importID = nil
+          +        busy = ""
+          +      }
+          +      var current = ""
+                 do {
+                   for url in urls {
+          +          current = url.lastPathComponent
+          +          let previous = missing
+                     let id = UUID()
+                     importID = id
+          @@ -103,7 +146,10 @@ final class StageModel: ObservableObject {
+                     busy = apk ? "正在校验并提取原 APK，请保持前台" : "正在导入 " + url.lastPathComponent
+                     try await Task.detached(priority: .userInitiated) {
+          -            let opened = url.startAccessingSecurityScopedResource()
+          -            defer { if opened { url.stopAccessingSecurityScopedResource() } }
+                       if apk {
+          +              if url.pathExtension.lowercased() == "zip",
+          +                try url.resourceValues(forKeys: [.fileSizeKey]).fileSize != APKImport.expectedSize
+          +              {
+          +                throw StoryError("请在“文件”里解压 ZIP，再导入里面的 .stage 文件。")
+          +              }
+                         guard let index else { throw StoryError("工程中缺少 APKIndex.json。") }
+                         try APKImport(index: index).install(url, at: directory, progress: update)
+          @@ -119,9 +165,15 @@ final class StageModel: ObservableObject {
+                     progress = 1
+                     missing = packs.missing(in: directory)
+          +          if !apk {
+          +            let added = previous.filter { !missing.contains($0) }
+          +            importNote = added.isEmpty ? "这个包已经导入过了。" : "已导入 " + added.joined(separator: "、")
+          +          }
+                   }
+          +        current = "读取游戏数据"
+                   try load()
+          -      } catch { self.error = error.localizedDescription }
+          -      importID = nil
+          -      busy = ""
+          +      } catch {
+          +        missing = packs.missing(in: directory)
+          +        importNote = current + " · " + error.localizedDescription
+          +      }
+               }
+             }
+          diff --git a/App/StageView.swift b/App/StageView.swift
+          index 9459406..892a946 100644
+          --- a/App/StageView.swift
+          +++ b/App/StageView.swift
+          @@ -9,5 +9,5 @@ struct StageView: View {
+             @StateObject private var model = StageModel()
+             @Environment(\.scenePhase) private var phase
+          -  @State private var picking = false
+          +  @State private var picking: ResourceSelection?
+             @State private var saves = false
+             @State private var sheet: Panel?
+          @@ -51,9 +51,5 @@ struct StageView: View {
+               }
+               .onChange(of: model.game?.revision) { _ in hideText = false }
+          -    .fileImporter(
+          -      isPresented: $picking, allowedContentTypes: [.item], allowsMultipleSelection: true
+          -    ) { response in
+          -      do { model.install(try response.get()) } catch { model.error = error.localizedDescription }
+          -    }
+          +    .onOpenURL { url in model.openPack(url) }
+               .alert(
+                 "Shot Trick",
+          @@ -140,44 +136,20 @@ struct StageView: View {
+                 )
+                 .ignoresSafeArea()
+          -      FittingPanel {
+          -        VStack(spacing: layout.compact ? 12 : 20) {
+          +      ScrollView {
+          +        VStack(spacing: layout.compact ? 12 : 17) {
+                     if !layout.short {
+                       Image(systemName: "suit.diamond.fill").foregroundColor(.champagne).font(.title2)
+          -            Text("PUKEY GODDESS").tracking(4).font(.caption.bold())
+                     }
+          -          Text("SHOT TRICK")
+          -            .font(.system(size: layout.compact ? 30 : 44, weight: .bold, design: .serif))
+          +          Text("酒鬼女神的酒诡")
+          +            .font(.system(size: layout.compact ? 28 : 36, weight: .bold, design: .serif))
+                       .foregroundColor(.champagne).lineLimit(1).minimumScaleFactor(0.7)
+          -          if !layout.short { Divider() }
+          -          Text("从「文件」选择原 APK")
+          -            .font(.headline)
+          -          Text("支持 Rebuild 1.0（876,252,142 字节）。在本机提取资源，请额外预留 2.5 GB，并保持应用在前台。")
+          -            .multilineTextAlignment(.center).lineSpacing(3).font(.subheadline)
+          -          if model.busy.isEmpty {
+          -            DisclosureGroup("已有 .stage 文件？也可分次导入") {
+          -              if let parts = model.packs?.parts {
+          -                ForEach(parts, id: \.name) { part in
+          -                  let needed = model.missing.contains(part.name)
+          -                  HStack(spacing: 8) {
+          -                    Image(systemName: needed ? "circle" : "checkmark.circle.fill")
+          -                      .foregroundColor(needed ? .champagne : .green)
+          -                      .accessibilityLabel(needed ? "待导入" : "已导入")
+          -                    Text(part.name).font(.subheadline.monospaced())
+          -                    Spacer(minLength: 2)
+          -                    Text("\(Int((Double(part.bytes)/1_000_000).rounded())) MB")
+          -                      .font(.caption.monospacedDigit()).foregroundColor(.champagne)
+          -                  }.accessibilityElement(children: .combine)
+          -                    .padding(.vertical, 3)
+          -                }
+          -              }
+          -            }.font(.footnote)
+          +          packStatus
+          +          if !model.importNote.isEmpty {
+          +            Text(model.importNote).font(.subheadline.weight(.medium))
+          +              .foregroundColor(.champagne).fixedSize(horizontal: false, vertical: true)
+          +              .frame(maxWidth: .infinity, alignment: .leading)
+                     }
+                     if model.busy.isEmpty {
+          -            Button {
+          -              picking = true
+          -            } label: {
+          -              Label("选择 APK 或资源包", systemImage: "folder")
+          -            }
+          -            .buttonStyle(GameButton(filled: true))
+          +            importControls
+                     } else {
+                       ProgressView(value: model.progress) {
+          @@ -188,7 +160,73 @@ struct StageView: View {
+                       .tint(.champagne)
+                     }
+          -        }.padding(layout.compact ? 4 : 14).plate(layout.compact ? 12 : 24)
+          -          .frame(maxWidth: 460)
+          -      }.padding(layout.margin)
+          +        }
+          +        .plate(layout.compact ? 16 : 26)
+          +        .frame(maxWidth: 472)
+          +        .padding(layout.margin)
+          +        .frame(maxWidth: .infinity, minHeight: max(0, layout.size.height))
+          +      }
+          +    }
+          +    .sheet(item: $picking) { mode in
+          +      ResourcePicker(multiple: mode == .multiple) { urls in
+          +        picking = nil
+          +        if let urls { model.install(urls) }
+          +      }
+          +      .ignoresSafeArea()
+          +    }
+          +  }
+          +
+          +  private var packStatus: some View {
+          +    let parts = model.packs?.parts ?? []
+          +    return VStack(spacing: 10) {
+          +      HStack {
+          +        Text("离线资源包").font(.headline)
+          +        Spacer()
+          +        Text("已导入 \(parts.count - model.missing.count) / \(parts.count)")
+          +          .font(.subheadline.monospacedDigit()).foregroundColor(.champagne)
+          +      }
+          +      Divider()
+          +      ForEach(parts, id: \.name) { part in
+          +        let needed = model.missing.contains(part.name)
+          +        HStack(spacing: 8) {
+          +          Image(systemName: needed ? "circle" : "checkmark.circle.fill")
+          +            .foregroundColor(needed ? .champagne : .green)
+          +            .accessibilityLabel(needed ? "待导入" : "已导入")
+          +          Text(part.name).font(.subheadline.monospaced())
+          +          Spacer(minLength: 2)
+          +          Text(needed ? "\(Int((Double(part.bytes) / 1_000_000).rounded())) MB" : "已导入")
+          +            .font(.caption.monospacedDigit()).foregroundColor(needed ? .champagne : .green)
+          +        }.accessibilityElement(children: .combine)
+          +      }
+          +    }
+          +  }
+          +
+          +  private var importControls: some View {
+          +    let device = UIDevice.current.userInterfaceIdiom == .pad ? "我的 iPad" : "我的 iPhone"
+          +    let app = Bundle.main.object(forInfoDictionaryKey: "CFBundleDisplayName") as? String
+          +      ?? "酒鬼女神的酒诡"
+          +    return VStack(spacing: 12) {
+          +      HStack(spacing: 10) {
+          +        Button { picking = .single } label: {
+          +          Label("选一个文件", systemImage: "doc").frame(maxWidth: .infinity)
+          +        }.buttonStyle(GameButton(filled: true))
+          +        Button("多选") { picking = .multiple }
+          +          .accessibilityLabel("选择多个资源包")
+          +      }
+          +      Text("三个 .stage 包可分次导入，集齐后自动进入游戏。")
+          +        .font(.footnote).frame(maxWidth: .infinity, alignment: .leading)
+          +      Divider()
+          +      VStack(alignment: .leading, spacing: 6) {
+          +        Text("也可以直接复制到本机").font(.subheadline.bold())
+          +        Text("在“文件”里把 .stage 复制到下方目录，再回到这里点扫描。")
+          +        Text("\(device) → \(app) → 资源包").foregroundColor(.champagne)
+          +      }
+          +      .font(.footnote).fixedSize(horizontal: false, vertical: true)
+          +      .frame(maxWidth: .infinity, alignment: .leading)
+          +      Button { model.scanInbox() } label: {
+          +        Label("扫描本机资源包", systemImage: "folder").frame(maxWidth: .infinity)
+          +      }
+          +      Text("也支持单选 Rebuild 1.0 原 APK（876,252,142 字节）。使用 APK 时请额外预留 2.5 GB，保持前台。")
+          +        .font(.caption).foregroundColor(.white.opacity(0.75)).fixedSize(horizontal: false, vertical: true)
+          +        .frame(maxWidth: .infinity, alignment: .leading)
+               }
+             }
+          @@ -656,2 +694,46 @@ private struct SaveSheet: View {
+             }
+           }
+          +
+          +private enum ResourceSelection: String, Identifiable {
+          +  case single, multiple
+          +  var id: String { rawValue }
+          +}
+          +
+          +/// Ask the provider for a local copy. Single selection does not depend on
+          +/// the separate multiselect confirmation control on iPad.
+          +@MainActor
+          +private struct ResourcePicker: UIViewControllerRepresentable {
+          +  let multiple: Bool
+          +  let finish: ([URL]?) -> Void
+          +
+          +  func makeCoordinator() -> Coordinator { Coordinator(finish: finish) }
+          +
+          +  func makeUIViewController(context: Context) -> UIDocumentPickerViewController {
+          +    let controller = UIDocumentPickerViewController(forOpeningContentTypes: [.data], asCopy: true)
+          +    controller.allowsMultipleSelection = multiple
+          +    controller.delegate = context.coordinator
+          +    return controller
+          +  }
+          +
+          +  func updateUIViewController(_ controller: UIDocumentPickerViewController, context: Context) {}
+          +
+          +  @MainActor
+          +  final class Coordinator: NSObject, UIDocumentPickerDelegate {
+          +    private var finish: (([URL]?) -> Void)?
+          +
+          +    init(finish: @escaping ([URL]?) -> Void) {
+          +      self.finish = finish
+          +      super.init()
+          +    }
+          +
+          +    func documentPicker(_ controller: UIDocumentPickerViewController, didPickDocumentsAt urls: [URL]) {
+          +      finish?(urls)
+          +      finish = nil
+          +    }
+          +
+          +    func documentPickerWasCancelled(_ controller: UIDocumentPickerViewController) {
+          +      finish?(nil)
+          +      finish = nil
+          +    }
+          +  }
+          +}
+          diff --git a/Core/Archive.swift b/Core/Archive.swift
+          index 8d4f545..aee67a5 100644
+          --- a/Core/Archive.swift
+          +++ b/Core/Archive.swift
+          @@ -15,4 +15,47 @@ struct PackList: Decodable {
+             let parts: [Part]
+           
+          +  // Only Documents is shared with Files. Saved games and installed assets stay private.
+          +  static func prepareInbox(in documents: URL) throws -> URL {
+          +    let folder = documents.appendingPathComponent("资源包", isDirectory: true)
+          +    let fm = FileManager.default
+          +    try fm.createDirectory(at: folder, withIntermediateDirectories: true)
+          +    let attributes = try fm.attributesOfItem(atPath: folder.path)
+          +    guard attributes[.type] as? FileAttributeType == .typeDirectory else {
+          +      throw StoryError("请在应用目录里创建名为“资源包”的文件夹。")
+          +    }
+          +    return folder
+          +  }
+          +
+          +  /// Find only local, complete candidates. install still validates their contents.
+          +  func inboxFiles(in documents: URL, installedAt base: URL) throws -> [URL] {
+          +    let inbox = try Self.prepareInbox(in: documents)
+          +    let pending = Set(missing(in: base))
+          +    var candidates = [String: URL]()
+          +    var incomplete: String?
+          +    for folder in [inbox, documents] {
+          +      let urls = try FileManager.default.contentsOfDirectory(
+          +        at: folder, includingPropertiesForKeys: [.isRegularFileKey, .isSymbolicLinkKey, .fileSizeKey],
+          +        options: [.skipsHiddenFiles])
+          +      for url in urls.sorted(by: { $0.lastPathComponent < $1.lastPathComponent })
+          +        where url.pathExtension.lowercased() == "stage"
+          +      {
+          +        let info = try url.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey, .fileSizeKey])
+          +        guard info.isRegularFile == true, info.isSymbolicLink != true else { continue }
+          +        guard let part = parts.first(where: { $0.bytes == info.fileSize }) else {
+          +          incomplete = url.lastPathComponent
+          +          continue
+          +        }
+          +        guard pending.contains(part.name) else { continue }
+          +        if candidates[part.name] == nil || url.lastPathComponent == part.name {
+          +          candidates[part.name] = url
+          +        }
+          +      }
+          +    }
+          +    if candidates.isEmpty, let incomplete {
+          +      throw StoryError("“\(incomplete)”大小不符。请等复制完成后再扫描。")
+          +    }
+          +    return parts.compactMap { candidates[$0.name] }
+          +  }
+          +
+             func missing(in base: URL) -> [String] {
+               parts.filter {
+          diff --git a/Core/StageLayout.swift b/Core/StageLayout.swift
+          index 721819e..a81b3a8 100644
+          --- a/Core/StageLayout.swift
+          +++ b/Core/StageLayout.swift
+          @@ -1,3 +1,6 @@
+           import Foundation
+          +#if canImport(CoreGraphics)
+          +import CoreGraphics
+          +#endif
+           
+           /// All sizes are in points inside the window's live safe area. No device model or
+          @@ -6,4 +9,8 @@ struct StageLayout: Equatable {
+             let size: CGSize
+           
+          +  static func == (lhs: StageLayout, rhs: StageLayout) -> Bool {
+          +    lhs.size.width == rhs.size.width && lhs.size.height == rhs.size.height
+          +  }
+          +
+             var compact: Bool { min(size.width, size.height) < 600 }
+             var portraitStage: Bool { compact && size.height > size.width }
+          diff --git a/StageKit.xcodeproj/project.pbxproj b/StageKit.xcodeproj/project.pbxproj
+          index febecb2..328ccd9 100644
+          --- a/StageKit.xcodeproj/project.pbxproj
+          +++ b/StageKit.xcodeproj/project.pbxproj
+          @@ -265,5 +265,5 @@
+           				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
+           				CODE_SIGN_STYLE = Automatic;
+          -				CURRENT_PROJECT_VERSION = 3;
+          +				CURRENT_PROJECT_VERSION = 4;
+           				GENERATE_INFOPLIST_FILE = NO;
+           				INFOPLIST_FILE = App/Info.plist;
+          @@ -272,5 +272,5 @@
+           					"@executable_path/Frameworks",
+           				);
+          -				MARKETING_VERSION = 1.2.0;
+          +				MARKETING_VERSION = 1.2.1;
+           				PRODUCT_BUNDLE_IDENTIFIER = org.stagekit.offline;
+           				PRODUCT_NAME = "$(TARGET_NAME)";
+          @@ -291,5 +291,5 @@
+           				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
+           				CODE_SIGN_STYLE = Automatic;
+          -				CURRENT_PROJECT_VERSION = 3;
+          +				CURRENT_PROJECT_VERSION = 4;
+           				GENERATE_INFOPLIST_FILE = NO;
+           				INFOPLIST_FILE = App/Info.plist;
+          @@ -298,5 +298,5 @@
+           					"@executable_path/Frameworks",
+           				);
+          -				MARKETING_VERSION = 1.2.0;
+          +				MARKETING_VERSION = 1.2.1;
+           				PRODUCT_BUNDLE_IDENTIFIER = org.stagekit.offline;
+           				PRODUCT_NAME = "$(TARGET_NAME)";
+          diff --git a/Tests/LayoutTests.swift b/Tests/LayoutTests.swift
+          index e0d3915..7c4efbb 100644
+          --- a/Tests/LayoutTests.swift
+          +++ b/Tests/LayoutTests.swift
+          @@ -1,3 +1,6 @@
+           import Foundation
+          +#if canImport(CoreGraphics)
+          +import CoreGraphics
+          +#endif
+           import XCTest
+           
+          @@ -5,4 +8,11 @@ import XCTest
+           
+           final class LayoutTests: XCTestCase {
+          +  func testEqualityUsesBothDimensions() {
+          +    let layout = StageLayout(size: .init(width: 375, height: 647))
+          +    XCTAssertEqual(layout, StageLayout(size: .init(width: 375, height: 647)))
+          +    XCTAssertNotEqual(layout, StageLayout(size: .init(width: 376, height: 647)))
+          +    XCTAssertNotEqual(layout, StageLayout(size: .init(width: 375, height: 648)))
+          +  }
+          +
+             // Representative safe rectangles in points, not simulator measurements.
+             let phones: [(CGSize, CGSize)] = [
+          diff --git a/Tests/PortTests.swift b/Tests/PortTests.swift
+          index c932b27..6f22532 100644
+          --- a/Tests/PortTests.swift
+          +++ b/Tests/PortTests.swift
+          @@ -80,4 +80,58 @@ final class PortTests: XCTestCase {
+             }
+           
+          +  func testInboxImportsOnlyNewPacksAndKeepsOriginals() throws {
+          +    let fm = FileManager.default
+          +    let root = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+          +    defer { try? fm.removeItem(at: root) }
+          +    let docs = root.appendingPathComponent("Documents", isDirectory: true)
+          +    let base = root.appendingPathComponent("Library", isDirectory: true)
+          +    try fm.createDirectory(at: base, withIntermediateDirectories: true)
+          +    let inbox = try PackList.prepareInbox(in: docs)
+          +    let first = inbox.appendingPathComponent("Sound1.stage")
+          +    let second = docs.appendingPathComponent("World1 2.STAGE")
+          +    let marker = "7bcbb284f04d0270f61bf13588b353d2b818223d6b1637f20eac296f847c7d95"
+          +    var data = Data("STAGE01\n".utf8)
+          +    data.append(contentsOf: [6, 0, 2, 0, 0, 0])
+          +    data.append(Data("a.json{}".utf8))
+          +    let packs = PackList(parts: [
+          +      .init(name: "Sound1.stage", bytes: data.count, sha256: marker, count: 1),
+          +      .init(name: "World1.stage", bytes: 99, sha256: "next", count: 1)
+          +    ])
+          +    XCTAssertTrue(try packs.inboxFiles(in: docs, installedAt: base).isEmpty)
+          +    try data.write(to: first)
+          +    try data.write(to: docs.appendingPathComponent("Sound1 2.stage"))
+          +    try Data(count: 99).write(to: second)
+          +    try Data(count: 99).write(to: inbox.appendingPathComponent("ignore.zip"))
+          +    let found = try packs.inboxFiles(in: docs, installedAt: base)
+          +    XCTAssertEqual(found.map(\.lastPathComponent), ["Sound1.stage", "World1 2.STAGE"])
+          +    try packs.install(try XCTUnwrap(found.first), at: base)
+          +    XCTAssertEqual(packs.missing(in: base), ["World1.stage"])
+          +    XCTAssertEqual(try packs.inboxFiles(in: docs, installedAt: base).map(\.lastPathComponent),
+          +                   [second.lastPathComponent])
+          +    XCTAssertEqual(try Data(contentsOf: first), data)
+          +    XCTAssertEqual(try Data(contentsOf: base.appendingPathComponent("a.json")), Data("{}".utf8))
+          +  }
+          +
+          +  func testInboxIgnoresLinksAndRejectsPartialCopies() throws {
+          +    let fm = FileManager.default
+          +    let root = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+          +    defer { try? fm.removeItem(at: root) }
+          +    let docs = root.appendingPathComponent("Documents", isDirectory: true)
+          +    let inbox = try PackList.prepareInbox(in: docs)
+          +    let packs = PackList(parts: [
+          +      .init(name: "Test.stage", bytes: 32, sha256: "marker", count: 1)
+          +    ])
+          +    let source = root.appendingPathComponent("outside")
+          +    try Data(count: 32).write(to: source)
+          +    try fm.createSymbolicLink(at: inbox.appendingPathComponent("link.stage"), withDestinationURL: source)
+          +    try fm.createDirectory(at: inbox.appendingPathComponent("folder.stage"), withIntermediateDirectories: true)
+          +    XCTAssertTrue(try packs.inboxFiles(in: docs, installedAt: root).isEmpty)
+          +    try Data(count: 2).write(to: inbox.appendingPathComponent("Test.stage"))
+          +    XCTAssertThrowsError(try packs.inboxFiles(in: docs, installedAt: root)) { error in
+          +      XCTAssertTrue(error.localizedDescription.contains("Test.stage"))
+          +    }
+          +    XCTAssertEqual(packs.missing(in: root), ["Test.stage"])
+          +  }
+          +
+             func testPackManifestAndPartialInstall() throws {
+               let bundle = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+          diff --git a/codemagic.yaml b/codemagic.yaml
+          index 5620f67..68e90eb 100644
+          --- a/codemagic.yaml
+          +++ b/codemagic.yaml
+          @@ -18,4 +18,5 @@ workflows:
+                   script: bash scripts/build-ios.sh
+               artifacts:
+          +      - build/artifacts/StageKit-iOS-arm64-unsigned.ipa
+                 - build/artifacts/StageKit-iOS-arm64-unsigned.app.zip
+                 - build/artifacts/*.log
+          diff --git a/scripts/build-ios.sh b/scripts/build-ios.sh
+          index 97ce8b9..19a0b56 100755
+          --- a/scripts/build-ios.sh
+          +++ b/scripts/build-ios.sh
+          @@ -12,6 +12,7 @@ out="$PWD/build/artifacts"
+           derived="$PWD/build/DerivedData"
+           archive="$out/StageKit-iOS-arm64-unsigned.app.zip"
+          +ipa="$out/StageKit-iOS-arm64-unsigned.ipa"
+           mkdir -p "$out"
+          -rm -f "$archive" "$out"/{toolchain,test,xcodebuild}.log
+          +rm -f "$archive" "$ipa" "$out"/{toolchain,test,xcodebuild}.log
+           
+           {
+          @@ -45,9 +46,23 @@ for source in Content/*; do
+           done
+           
+          -# Preserve the .app hierarchy. Publish only after the ZIP passes its CRC check.
+          +# Build both deliverables directly from the verified device bundle.
+           staging=$(mktemp -d "$out/.pack.XXXXXXXX")
+           trap 'rm -rf "$staging"' EXIT
+          +test -x "$app/$executable"
+          +mkdir -m 755 "$staging/Payload"
+          +COPYFILE_DISABLE=1 cp -Rp "$app" "$staging/Payload/"
+          +(
+          +    cd "$staging"
+          +    /usr/bin/zip -qry ipa.zip Payload
+          +    unzip -tq ipa.zip
+          +    unzip -p ipa.zip "Payload/StageKit.app/$executable" | cmp - "$app/$executable"
+          +    unzip -p ipa.zip Payload/StageKit.app/Info.plist | cmp - "$plist"
+          +)
+           ditto -c -k --keepParent "$app" "$staging/app.zip"
+           unzip -tq "$staging/app.zip"
+          +mv "$staging/ipa.zip" "$ipa"
+           mv "$staging/app.zip" "$archive"
+          +echo "Unsigned IPA: $ipa"
+           echo "Unsigned device build: $archive"
+          +wc -c "$ipa" "$archive"
+          +shasum -a 256 "$ipa" "$archive"
+          diff --git a/scripts/ipad-upload.py b/scripts/ipad-upload.py
+          index 3d8e87f..8274f58 100755
+          --- a/scripts/ipad-upload.py
+          +++ b/scripts/ipad-upload.py
+          @@ -19,5 +19,5 @@ def upload_workflow(original: str, digest: str) -> str:
+               steps = ("build-ios.sh", "simulator.sh")
+               artifact = "      - build/artifacts/"
+          -    if original.count(artifact) != 4:
+          +    if original.count(artifact) != 5:
+                   raise SystemExit("Unexpected artifact paths. Review ipad-upload.py.")
+               for name in steps:
+          diff --git a/scripts/simulator.sh b/scripts/simulator.sh
+          index 824bc76..a55fd60 100755
+          --- a/scripts/simulator.sh
+          +++ b/scripts/simulator.sh
+          @@ -49,4 +49,5 @@ while read -r family device state; do
+               done
+               cat "$receipt"
+          +    test -d "$container/Documents/资源包"
+               sleep 1
+               xcrun simctl io "$device" screenshot "$out/first-launch-$family.png"
+          diff --git a/scripts/verify_platform.py b/scripts/verify_platform.py
+          index d0d5da0..02430b9 100644
+          --- a/scripts/verify_platform.py
+          +++ b/scripts/verify_platform.py
+          @@ -24,7 +24,18 @@ def verify(info):
+                   if not isinstance(values, list) or set(values) != wanted:
+                       raise ValueError(f"Unexpected {key} in device bundle. Found {values!r}, expected {wanted!r}.")
+          +    for key in ("UIFileSharingEnabled", "LSSupportsOpeningDocumentsInPlace"):
+          +        if info.get(key) is not True:
+          +            raise ValueError(f"Missing Files support in the processed app plist ({key}).")
+          +    pack_type = "org.stagekit.offline.assetpack"
+          +    if not any(pack_type in doc.get("LSItemContentTypes", [])
+          +               for doc in info.get("CFBundleDocumentTypes", [])):
+          +        raise ValueError("Opening .stage files is not registered.")
+          +    if not any(t.get("UTTypeIdentifier") == pack_type and
+          +               "stage" in t.get("UTTypeTagSpecification", {}).get("public.filename-extension", [])
+          +               for t in info.get("UTExportedTypeDeclarations", [])):
+          +        raise ValueError("Missing .stage extension in the processed app plist.")
+           
+           
+           if __name__ == "__main__":
+               verify(plistlib.loads(Path(sys.argv[1]).read_bytes()))
+          -    print("Confirmed iPhone and iPad device families and rotations.")
+          +    print("Confirmed iPhone and iPad families, rotations, Files sharing and .stage type.")
+          diff --git a/tools/test_platform.py b/tools/test_platform.py
+          index dcf86ce..14d081b 100644
+          --- a/tools/test_platform.py
+          +++ b/tools/test_platform.py
+          @@ -30,4 +30,10 @@ class PlatformTests(unittest.TestCase):
+                       platform_check.verify(dict(self.info, CFBundleSupportedPlatforms=["iPhoneSimulator"]))
+           
+          +    def test_files_support_is_required(self):
+          +        for key in ("UIFileSharingEnabled", "LSSupportsOpeningDocumentsInPlace",
+          +                    "CFBundleDocumentTypes", "UTExportedTypeDeclarations"):
+          +            with self.subTest(key=key), self.assertRaises(ValueError):
+          +                platform_check.verify({k: v for k, v in self.info.items() if k != key})
+          +
+               def test_bad_orientation_rejected(self):
+                   for suffix in ["", "~iphone", "~ipad"]:
+          STAGE_FIX4
+          cd StageKit-unpacked
+          shasum -a 256 -c - <<'STAGE_FILES'
+          af9d98eff2d72ff63495c9e08f409aae816ea60f032dae50c808aba665b059c4  App/Artwork.swift
+          db5120604bffebd1124a2226918acbcdd0c0a18ac7bc2410d06d9d57cd6bac01  App/Info.plist
+          6c885aa4fe5140c2716be62edb2aab544fcdf1b5679c03511e6919d763acad75  App/StageApp.swift
+          56be9b344cc51ce417a8df30895df23035897b54a46f4593ab1e2b488477ed39  App/StageView.swift
+          2124c080b3e5ab79ab031f9e37ee17cefc35c5eebd30e4d1469017a9caf57d5f  Core/Archive.swift
+          e4559e2b1385cebfd3cd86a721918846e9dc13aa69c0455b99a7e197b4639f4d  Core/StageLayout.swift
+          b937391b6f321531838d7533f60c830e2df8c461844bb55ff0239ef16564ee11  StageKit.xcodeproj/project.pbxproj
+          7a44a964df7a74c45b7055be0138c090baf49e8ebe4809406d9a3c28a03696e5  Tests/LayoutTests.swift
+          5f9abe9b769524068f2da90aead2e9b99982ad2ed766d23e6de63b10aadf274e  Tests/PortTests.swift
+          024df141333e66a80c040b0ad17afa022368359d920546a9e682453d9b43ee70  codemagic.yaml
+          a20dd7ede78652ec5efca18c41fc46e45fce8641577528c3332d0ab4d7e7d779  scripts/build-ios.sh
+          8e546e26357685748b19b90c36e418b042b2341f96ad4edb7173a6c97051857b  scripts/ipad-upload.py
+          37c1406d34b6b352d6e566cf27bc0993423c52f46ba9de3aee10853336313874  scripts/simulator.sh
+          13556978a43eab4380a776247c6cab02ff21ff177f39136e8f1f7d83f9cb1345  scripts/verify_platform.py
+          8abb15d1be3a15127b4d0c0bcd6cca24fff69e868380e6d0f5abcabb095fed69  tools/test_platform.py
+          STAGE_FILES
+      - name: Test core and package the unsigned IPA
+        script: |
+          set -euo pipefail
+          cd StageKit-unpacked
+          bash scripts/build-ios.sh || {
+            status=$?
+            echo "First build errors"
+            grep -h -m 8 'error:' build/artifacts/*.log || true
+            exit "$status"
+          }
+    artifacts:
+      - StageKit-unpacked/build/artifacts/StageKit-iOS-arm64-unsigned.ipa
+      - StageKit-unpacked/build/artifacts/StageKit-iOS-arm64-unsigned.app.zip
+      - StageKit-unpacked/build/artifacts/*.log
+
+  ios-simulator-preview:
+    name: Fix4 - Shot Trick iPhone + iPad first launch (optional)
+    instance_type: mac_mini_m2
+    max_build_duration: 30
+    environment:
+      xcode: latest
+    scripts:
+      - *prepare_stagekit
+      - name: Check first launch on iPhone and iPad
+        script: |
+          set -euo pipefail
+          cd StageKit-unpacked
+          exec bash scripts/simulator.sh
+    artifacts:
+      - StageKit-unpacked/build/artifacts/first-launch-*.png
+      - StageKit-unpacked/build/artifacts/simulator.log
